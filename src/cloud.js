@@ -299,8 +299,17 @@ export async function cloudSetup({ cfgFile = 'cloud.txt', ask, log = console.log
   if (topic) await setSecret(cfg, 'NTFY_TOPIC', topic); else log('  no notify.txt yet — run setup-iphone.bat, then this again');
 
   log('4/5 turning on the dashboard website ...');
-  try { await gh(cfg, 'POST', `/repos/${cfg.repo}/pages`, { build_type: 'workflow' }); }
-  catch (e) { if (e.status === 409) await gh(cfg, 'PUT', `/repos/${cfg.repo}/pages`, { build_type: 'workflow' }).catch(() => {}); else throw e; }
+  let pages = await gh(cfg, 'GET', `/repos/${cfg.repo}/pages`).catch(() => null);
+  if (!pages) {
+    try { await gh(cfg, 'POST', `/repos/${cfg.repo}/pages`, { build_type: 'workflow' }); pages = { build_type: 'workflow' }; }
+    catch (e) { if (e.status !== 403 && e.status !== 409) throw e; }
+  }
+  if (pages && pages.build_type !== 'workflow') await gh(cfg, 'PUT', `/repos/${cfg.repo}/pages`, { build_type: 'workflow' }).catch(() => {});
+  if (!pages) {
+    log('  ! GitHub needs you to switch the website on once, by hand (10 seconds):');
+    log(`    open https://github.com/${cfg.repo}/settings/pages`);
+    log('    Build and deployment -> Source -> choose "GitHub Actions". Then run setup-cloud again.');
+  } else log('  website is on');
 
   log('5/5 sending your watchlist and starting the first check ...');
   await cloudSync({ cfgFile, log: (m) => log('  ' + m) });
