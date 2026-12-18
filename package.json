@@ -1,0 +1,25 @@
+{
+  "name": "product-extractor",
+  "version": "0.1.0",
+  "description": "Compliance-first product data extractor for single, publicly accessible product pages.",
+  "type": "module",
+  "bin": {
+    "product-extractor": "src/cli.js"
+  },
+  "scripts": {
+    "extract": "node src/cli.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "libsodium-wrappers": "^0.7.16",
+    "robots-parser": "^3.0.1"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.48.0"
+  },
+  "license": "MIT"
+}
