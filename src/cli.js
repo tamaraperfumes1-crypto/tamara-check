@@ -1,0 +1,233 @@
+#!/usr/bin/env node
+// CLI: node src/cli.js <url> [more urls...] [--format json|csv] [--out file] [--mode auto|static|dynamic]
+import { parseArgs } from 'node:util';
+import { scrapeProduct } from './scrape.js';
+import { RateLimiter, ComplianceError } from './compliance.js';
+import { emit } from './output.js';
+import { config } from './config.js';
+import { logger, setLevel } from './logger.js';
+
+const HELP = `
+Usage: product-extractor <product-url> [<url> ...] [options]
+
+Options:
+  -f, --format <json|csv|ebay|none>
+                              json, csv, ebay = eBay Seller Hub drafts upload file, none = only --json-out (default: json)
+  -o, --out <file>            Write to file instead of stdout
+  -i, --input <file>          Text file with one product URL per line
+      --append                Add rows to an existing output file instead of overwriting (ebay format)
+      --brand <name>          Fallback brand for eBay title/description when the page doesn't state one
+      --price <usd>           eBay price in USD (otherwise left blank; set it in the draft)
+      --qty <n>               eBay quantity (default: 1, --new-run: 3)
+      --images                Put the page's image URLs in the eBay file. ONLY for images you have
+                              permission to use (e.g. official brand images as an authorised reseller)
+      --json-out <file>       Also save full extracted data as JSON (for importing into other systems)
+      --compare-latest <dir>  Compare with the newest products-*.json in <dir> (price & stock check)
+      --alerts-out <file>     Write the changes found by --compare-latest (empty file = nothing changed)
+      --purpose <new|check>   check = price/stock run: headless browser only when price or stock is unclear
+      --add-to-watchlist <f>  Add the input links to the watchlist file (every product checked daily)
+      --archive-input <dir>   After the run, move the input links to <dir>/links-done-DATE.txt and empty the input file
+      --notify-file <file>    Send the daily check result to your phone (ntfy topic inside the file)
+      --setup-notify <file>   Create a private ntfy topic in <file> and send a test notification
+      --new-run               Daily step 1: links.txt -> folder «منتجات جديدة» (eBay file + data), links move to watchlist.txt
+      --check-run             Daily step 2: watchlist.txt -> folder «الفحص اليومي» (one JSON + one Excel file per day),
+                              compares with the previous day, phone notification + Windows popup
+  -m, --mode <auto|static|dynamic>
+                              auto = plain HTTP first, headless browser only if fields are missing
+  -d, --delay <ms>            Min delay between requests to one host (default: ${config.minDelayMs}, floor 1000)
+      --lang <code>           Content language to request (default: en). Use ar for Arabic text
+      --user-agent <ua>       Override the identifying User-Agent
+      --allow-local           Permit localhost/private hosts (testing only)
+  -v, --verbose               Debug logging
+  -h, --help
+
+Only use on pages you are permitted to access. robots.txt is enforced; site terms are your responsibility.
+`;
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    format: { type: 'string', short: 'f', default: 'json' },
+    out: { type: 'string', short: 'o' },
+    input: { type: 'string', short: 'i' },
+    append: { type: 'boolean', default: false },
+    brand: { type: 'string' },
+    price: { type: 'string' },
+    qty: { type: 'string' },
+    images: { type: 'boolean', default: false },
+    'json-out': { type: 'string' },
+    'compare-latest': { type: 'string' },
+    'alerts-out': { type: 'string' },
+    purpose: { type: 'string', default: 'new' },
+    'add-to-watchlist': { type: 'string' },
+    'archive-input': { type: 'string' },
+    'notify-file': { type: 'string' },
+    'setup-notify': { type: 'string' },
+    'new-run': { type: 'boolean', default: false },
+    'check-run': { type: 'boolean', default: false },
+    mode: { type: 'string', short: 'm', default: 'auto' },
+    delay: { type: 'string', short: 'd' },
+    'user-agent': { type: 'string' },
+    lang: { type: 'string', default: 'en' },
+    'allow-local': { type: 'boolean', default: false },
+    verbose: { type: 'boolean', short: 'v', default: false },
+    help: { type: 'boolean', short: 'h', default: false },
+  },
+});
+
+// ---- daily presets: Arabic folder names are handled here, so the .bat file stays plain ASCII ----
+const NEW_DIR = 'منتجات جديدة', CHECK_DIR = 'الفحص اليومي';
+{
+  const { localDate } = await import('./check.js');
+  const { join } = await import('node:path');
+  const { existsSync } = await import('node:fs');
+  const D = localDate();
+  if (values['new-run']) {
+    values.qty ??= '3';   // eBay quantity is always 3 (needed for «Buy 3»)
+    values.input ??= 'links.txt'; values.format = 'ebay'; values.append = true;
+    values.out ??= join(NEW_DIR, `ebay-upload-${D}.csv`);
+    values['json-out'] ??= join(NEW_DIR, `new-${D}.json`);
+    values['add-to-watchlist'] ??= 'watchlist.txt';
+    values['archive-input'] ??= NEW_DIR;
+  }
+  if (values['check-run']) {
+    values.input ??= 'watchlist.txt'; values.format = 'none'; values.purpose = 'check';
+    values['json-out'] ??= join(CHECK_DIR, `فحص-${D}.json`);
+    values['compare-latest'] ??= CHECK_DIR;
+    values['alerts-out'] ??= join(CHECK_DIR, `تنبيهات-${D}.txt`);
+    values['daily-csv'] = join(CHECK_DIR, `فحص-${D}.csv`);
+    // once the cloud check is set up, the phone gets its notifications from GitHub — don't send twice
+    if (!values['notify-file'] && existsSync('notify.txt') && !existsSync('cloud.txt')) values['notify-file'] = 'notify.txt';
+    values.popup = true;
+    if (!existsSync(values.input)) { logger.info('no watchlist yet, nothing to check'); process.exit(0); }
+  }
+}
+
+if (values['setup-notify']) {
+  const { readTopic, createTopic, push } = await import('./notify.js');
+  const topic = (await readTopic(values['setup-notify'])) || (await createTopic(values['setup-notify']));
+  try {
+    await push(topic, { title: 'TAMARA ✅ الإشعارات شغالة', body: 'من النهارده هيوصلك هنا نتيجة الفحص اليومي للأسعار والمخزون.', tags: 'tada' });
+    process.stdout.write(`\n  Your ntfy topic:   ${topic}\n\n  1) Install "ntfy" from the App Store\n  2) Tap + and type the topic exactly as above\n  3) A test notification was just sent\n\n`);
+    process.exit(0);
+  } catch (e) { process.stderr.write(`Could not send the test notification: ${e.message}\nTopic saved: ${topic}\n`); process.exit(1); }
+}
+if (values.input) {
+  const { readFile } = await import('node:fs/promises');
+  const lines = (await readFile(values.input, 'utf8')).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  positionals.push(...lines);
+}
+if (values.input && !positionals.length && !values.help) {
+  logger.info('no links in input file, nothing to do', { file: values.input });
+  if (!values['compare-latest']) process.exit(0);
+}
+if (values.help || (!positionals.length && !values.input)) { process.stdout.write(HELP); process.exit(values.help ? 0 : 1); }
+if (!['json', 'csv', 'ebay', 'none'].includes(values.format)) { console.error('--format must be json, csv, ebay or none'); process.exit(1); }
+const price = values.price != null ? Number(values.price) : null;
+if (price != null && !(price > 0)) { console.error('--price must be a positive number'); process.exit(1); }
+const quantity = Math.max(1, parseInt(values.qty ?? '1', 10) || 1);
+if (!['auto', 'static', 'dynamic'].includes(values.mode)) { console.error('--mode must be auto, static or dynamic'); process.exit(1); }
+if (values.verbose) setLevel('debug');
+if (values.images && values.format === 'ebay') {
+  logger.warn('--images: image URLs from source pages will be included. Make sure you are allowed to use them ' +
+    '(e.g. written permission from the brand). eBay removes listings that use photos without permission.');
+}
+
+{ // create output folders if they don't exist yet
+  const { mkdir } = await import('node:fs/promises');
+  const { dirname } = await import('node:path');
+  for (const f of [values.out, values['json-out'], values['alerts-out'], values['daily-csv']]) if (f) await mkdir(dirname(f), { recursive: true }).catch(() => {});
+}
+const minDelayMs = Math.max(1000, Number(values.delay ?? config.minDelayMs) || config.minDelayMs);
+const limiter = new RateLimiter(minDelayMs);
+const records = [];
+const failed = [];
+let failures = 0;
+
+for (const url of positionals) {
+  try {
+    const rec = await scrapeProduct(url, {
+      mode: values.mode, limiter,
+      userAgent: values['user-agent'] || config.userAgent,
+      allowLocal: values['allow-local'],
+      lang: String(values.lang || 'en').toLowerCase(),
+      purpose: values.purpose === 'check' ? 'check' : 'new',
+    });
+    records.push(rec);
+    logger.info('extracted', { url, status: rec.status, warnings: rec.warnings });
+  } catch (err) {
+    failures++;
+    logger.error(err instanceof ComplianceError ? 'blocked by compliance check' : 'extraction failed',
+      { url, error: err.message });
+    failed.push({ source_url: url, status: 'error', error: err.message, extracted_at: new Date().toISOString() });
+  }
+}
+
+let previous = null;
+if (values['compare-latest']) {
+  const { latestRun } = await import('./check.js');
+  previous = (await latestRun(values['compare-latest'], values['json-out'])) || (await latestRun('output', values['json-out']));
+}
+if (records.length || failed.length) {
+  if (records.length && values.format !== 'none') await emit(records, {
+    format: values.format, out: values.out, append: values.append,
+    ebay: { brand: values.brand, price, quantity, images: values.images },
+  });
+  if (values['json-out']) {
+    const { writeFile } = await import('node:fs/promises');
+    const out = records.map((r) => (values.brand && !r.metadata?.brand
+      ? { ...r, metadata: { ...r.metadata, brand: values.brand } } : r));
+    let all = [...out, ...failed];
+    if (values.append) {   // same day, second run: keep the first run's products too
+      try {
+        const { readFile } = await import('node:fs/promises');
+        const old = JSON.parse(await readFile(values['json-out'], 'utf8'));
+        const mine = new Set(all.map((r) => r.source_url));
+        all = [...(Array.isArray(old) ? old : [old]).filter((r) => !mine.has(r.source_url)), ...all];
+      } catch { /* no earlier file today */ }
+    }
+    await writeFile(values['json-out'], JSON.stringify(all, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    logger.info('wrote json', { file: values['json-out'], count: records.length });
+  }
+}
+if (values.out && records.length) logger.info('wrote output', { file: values.out, count: records.length });
+if (values['compare-latest']) {
+  const { compareRuns, writeAlerts, alertsText } = await import('./check.js');
+  const changes = compareRuns(previous?.records || [], [...records, ...failed]);
+  if (values['alerts-out']) await writeAlerts(values['alerts-out'], changes);
+  if (values['daily-csv']) {
+    const { writeDailyCsv } = await import('./check.js');
+    await writeDailyCsv(values['daily-csv'], records, failed, changes);
+    logger.info('daily Excel file written', { file: values['daily-csv'], products: records.length + failed.length });
+  }
+  if (values.popup && changes.length) {
+    const { showPopup } = await import('./popup.js');
+    showPopup(alertsText(changes));
+  }
+  if (values['notify-file']) {
+    const { readTopic, sendDaily } = await import('./notify.js');
+    const topic = await readTopic(values['notify-file']);
+    if (!topic) logger.warn('no ntfy topic yet: run setup-iphone.bat', { file: values['notify-file'] });
+    else {
+      try {
+        const n = await sendDaily(topic, { changes, records, failed }, { gapMs: Number(process.env.NTFY_GAP_MS ?? 1500) });
+        logger.info('phone notifications sent', { count: n });
+      }
+      catch (e) { logger.warn('phone notification failed', { error: e.message }); }
+    }
+  }
+  logger.info('daily check', { compared_with: previous?.file || 'nothing (first run)', alerts: changes.length });
+  if (changes.length && !values['alerts-out']) process.stderr.write(alertsText(changes));
+}
+if (values['add-to-watchlist']) {
+  const { addToWatchlist } = await import('./watchlist.js');
+  const added = await addToWatchlist(values['add-to-watchlist'], records.map((r) => r.source_url));
+  logger.info('watchlist updated', { file: values['add-to-watchlist'], added });
+}
+if (values['archive-input'] && values.input) {
+  const { archiveInput } = await import('./watchlist.js');
+  const { localDate } = await import('./check.js');
+  const r = await archiveInput(values.input, values['archive-input'], localDate(), records.map((x) => x.source_url));
+  logger.info('done links moved out of the input file; failed ones kept for tomorrow', r);
+}
+process.exit(failures && !records.length ? 2 : 0);
