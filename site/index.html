@@ -123,6 +123,20 @@ main{padding:10px 12px calc(110px + env(safe-area-inset-bottom));max-width:760px
 .dock-in{max-width:760px;margin:0 auto;display:flex;gap:10px;align-items:center}
 .dock .btn.primary{flex:1;min-height:54px;font-size:16.5px;border-radius:16px}
 .dock .icon-btn{margin:0;width:54px;height:54px;border-radius:16px}
+.cats{display:flex;gap:6px;margin-top:10px;padding:4px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+.cats::-webkit-scrollbar{display:none}
+.cat{flex:1 0 auto;min-height:38px;padding:0 12px;border:0;border-radius:10px;background:transparent;font-size:14px;font-weight:700;color:var(--muted);cursor:pointer;white-space:nowrap}
+.cat[aria-pressed="true"]{background:var(--surface);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.cat b{display:inline-block;font-weight:800;font-variant-numeric:tabular-nums;margin-inline-start:7px;color:var(--faint)}
+.prog{max-width:760px;margin:0 auto 8px;padding:10px 12px;border-radius:14px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow)}
+.prog-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:14px;font-weight:700}
+.prog-top b{font-size:20px;font-weight:800;color:var(--gold)}
+.prog-bar{height:10px;border-radius:99px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden;margin-top:8px}
+.prog-bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--gold),#d9b46a);transition:width .6s ease}
+.prog.wait .prog-bar i{width:30%!important;animation:slide 1.4s ease-in-out infinite}
+.prog.done .prog-bar i{background:var(--ok)} .prog.done .prog-top b{color:var(--ok)}
+@keyframes slide{0%{transform:translateX(120%)}100%{transform:translateX(-340%)}}
+.prog small{display:block;color:var(--muted);font-size:12.5px;margin-top:6px}
 .run{max-width:760px;margin:0 auto 8px;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:14px;background:var(--info-soft);color:var(--info);font-size:14px;font-weight:700}
 .run.ok{background:var(--ok-soft);color:var(--ok)} .run.bad{background:var(--bad-soft);color:var(--bad)}
 .spin{width:16px;height:16px;border-radius:50%;border:2.5px solid currentColor;border-inline-end-color:transparent;animation:spin .8s linear infinite;flex:none}
@@ -169,6 +183,7 @@ dialog::backdrop{background:rgba(10,8,6,.45)}
       </div>
       <button class="icon-btn" id="reload" type="button" aria-label="تحديث البيانات">↻</button>
     </div>
+    <div class="cats" id="cats" role="toolbar" aria-label="الأقسام" hidden></div>
     <div class="chips" id="chips" role="toolbar" aria-label="فلترة"></div>
     <div class="tools">
       <label class="sr" for="q">بحث</label>
@@ -189,6 +204,11 @@ dialog::backdrop{background:rgba(10,8,6,.45)}
     <div class="sentinel" id="sentinel"></div>
   </main>
   <div class="dock">
+    <div class="prog" id="prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="تقدّم الفحص" hidden>
+      <div class="prog-top"><span id="prog-label">الفحص شغال…</span><b class="num" id="prog-pct">0%</b></div>
+      <div class="prog-bar"><i id="prog-fill"></i></div>
+      <small id="prog-sub"></small>
+    </div>
     <div class="run" id="run" role="status" aria-live="polite" hidden></div>
     <div class="dock-in">
       <button class="btn primary" id="scan" type="button">🔄 افحص دلوقتي</button>
@@ -252,7 +272,17 @@ async function loadData(password){
 }
 
 /* ── state ── */
-var S = { data:null, pw:null, filter:"all", q:"", sort:"imp", shown:0, open:{} };
+var S = { data:null, pw:null, filter:"all", cat:"all", q:"", sort:"imp", shown:0, open:{} };
+var CATS = {perfume:["🌸","عطور"], watch:["⌚","ساعات"], makeup:["💄","مكياج"], bag:["👜","شنط"], other:["📦","تاني"]};
+function inCat(it){ return S.cat === "all" || (it.cat || "other") === S.cat; }
+function cats(){
+  var items = S.data.items, n = {}; items.forEach(function(it){ var k = it.cat || "other"; n[k] = (n[k] || 0) + 1; });
+  var keys = Object.keys(CATS).filter(function(k){ return n[k]; });
+  var box = $("cats"); box.hidden = keys.length < 2;
+  if (box.hidden) { S.cat = "all"; return; }
+  box.innerHTML = '<button class="cat" type="button" data-c="all" aria-pressed="' + (S.cat === "all") + '">الكل<b class="num">' + items.length + '</b></button>' +
+    keys.map(function(k){ return '<button class="cat" type="button" data-c="' + k + '" aria-pressed="' + (S.cat === k) + '">' + CATS[k][0] + ' ' + CATS[k][1] + '<b class="num">' + n[k] + '</b></button>'; }).join("");
+}
 var PAGE = 40;
 var DEC3 = /^(KWD|BHD|OMR|JOD)$/i;
 function money(n, cur){ return typeof n === "number" && isFinite(n) ? n.toFixed(DEC3.test(cur || "") ? 3 : 2) + " " + (cur || "") : "—"; }
@@ -287,7 +317,7 @@ var FILTERS = [
   ["err","مشاكل",function(it){ return !!it.err; },"c-err"]
 ];
 function chips(){
-  var items = S.data.items;
+  var items = S.data.items.filter(inCat);
   $("chips").innerHTML = FILTERS.map(function(f){
     var n = items.filter(f[2]).length;
     if (!n && f[0] !== "all" && f[0] !== S.filter) return "";
@@ -298,7 +328,7 @@ function filtered(){
   var f = (FILTERS.find(function(x){ return x[0] === S.filter; }) || FILTERS[0])[2];
   var q = S.q.trim().toLowerCase();
   var list = S.data.items.filter(function(it){
-    if (!f(it)) return false;
+    if (!inCat(it) || !f(it)) return false;
     if (!q) return true;
     return (it.n + " " + it.b + " " + host(it.u)).toLowerCase().indexOf(q) !== -1;
   });
@@ -348,7 +378,7 @@ function card(it, i){
     '<button class="row" type="button" data-u="' + esc(it.u) + '" aria-expanded="' + open + '">' +
       '<span class="thumb" aria-hidden="true">' + esc((name.trim()[0] || "•").toUpperCase()) + thumb + '</span>' +
       '<span class="info"><span class="name" dir="auto">' + esc(name) + '</span>' +
-        '<span class="meta" dir="auto">' + esc([it.b, host(it.u)].filter(Boolean).join(" · ")) + '</span>' +
+        '<span class="meta" dir="auto">' + esc([CATS[it.cat] && it.cat !== "other" ? CATS[it.cat][0] : "", it.b, host(it.u)].filter(Boolean).join(" · ")) + '</span>' +
         '<span class="tags">' + tags + '</span></span>' +
       '<span class="price">' + price + '</span>' +
     '</button>' + more + '</article>';
@@ -377,7 +407,7 @@ function freshness(){
 }
 function show(){
   $("lock").hidden = true; $("app").hidden = false;
-  freshness(); chips(); render(true);
+  freshness(); cats(); chips(); render(true); watchProgress(false);
 }
 
 /* ── unlock ── */
@@ -394,6 +424,10 @@ $("lock-form").addEventListener("submit", async function(e){
 });
 
 /* ── interactions ── */
+$("cats").addEventListener("click", function(e){
+  var c = e.target.closest(".cat"); if (!c) return;
+  S.cat = c.getAttribute("data-c"); cats(); chips(); render(true); window.scrollTo({top:0});
+});
 $("chips").addEventListener("click", function(e){
   var c = e.target.closest(".chip"); if (!c) return;
   S.filter = c.getAttribute("data-f"); chips(); render(true); window.scrollTo({top:0});
@@ -434,18 +468,17 @@ async function checkRun(fromButton){
     if (!run) return;
     if (run.status !== "completed") {
       var mins = Math.max(0, Math.round((Date.now() - new Date(run.run_started_at || run.created_at)) / 60000));
-      runBox("", '<span class="spin" aria-hidden="true"></span> الفحص شغال… ' + (mins ? "بقاله " + mins + " دقيقة" : "لسه بادئ") + " — هيوصلك إشعار لما يخلص");
+      if ($("prog").hidden) { progExpect = true; watchProgress(false); }
       $("scan").disabled = true;
       pollT = setTimeout(function(){ checkRun(true); }, 20000);
       return;
     }
     $("scan").disabled = false;
+    if (progExpect && !startedAt) setTimeout(function(){ progExpect = false; watchProgress(false); }, 7000);   // e.g. a morning run that found today's check already done
     if (startedAt && new Date(run.updated_at) > startedAt) {
       startedAt = 0;
-      if (run.conclusion === "success") {
-        runBox("ok", "✅ الفحص خلص — بحدّث البيانات…");
-        setTimeout(async function(){ try { S.data = await loadData(S.pw); show(); } catch(e){} runBox("", ""); }, 4000);
-      } else runBox("bad", "⚠️ الفحص وقف (" + esc(run.conclusion) + ") — افتح GitHub ← Actions عشان تشوف السبب");
+      if (run.conclusion === "success") { if (progExpect || !$("prog").hidden) watchProgress(false); }
+      else { progExpect = false; $("prog").hidden = true; runBox("bad", "⚠️ الفحص وقف (" + esc(run.conclusion) + ") — افتح GitHub ← Actions عشان تشوف السبب"); }
     }
   } catch(e){ if (fromButton) runBox("bad", "⚠️ مفيش اتصال بـ GitHub"); }
 }
@@ -456,10 +489,58 @@ $("scan").addEventListener("click", async function(){
   runBox("", '<span class="spin" aria-hidden="true"></span> ببدأ الفحص…');
   try {
     var res = await gh("POST", "/actions/workflows/check.yml/dispatches", {ref:"main"});
-    if (res.status === 204) { startedAt = new Date(Date.now() - 5000); toast("✓ الفحص بدأ"); setTimeout(function(){ checkRun(true); }, 6000); }
+    if (res.status === 204) { startedAt = new Date(Date.now() - 5000); toast("✓ الفحص بدأ"); runBox("", ""); unlockAudio(); watchProgress(true); setTimeout(function(){ checkRun(true); }, 6000); }
     else { b.disabled = false; runBox("bad", res.status === 401 ? "⚠️ المفتاح غلط أو خلص — حط واحد جديد من ⚙️" : res.status === 403 || res.status === 404 ? "⚠️ المفتاح محتاج صلاحية Actions: Read and write على الريبو ده" : "⚠️ GitHub رد بـ " + res.status); }
   } catch(e){ b.disabled = false; runBox("bad", "⚠️ مفيش إنترنت؟"); }
 });
+
+/* ── progress 0–100% (read from the silent ntfy progress topic) + sound when done ── */
+var AC = null;
+function unlockAudio(){ try { AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === "suspended") AC.resume(); } catch(e){} }
+document.addEventListener("touchend", unlockAudio, {once:true}); document.addEventListener("click", unlockAudio, {once:true});
+function chime(){
+  try { unlockAudio(); if (!AC) return; var t = AC.currentTime;
+    [[880,0],[1175,.16],[1568,.32]].forEach(function(n){ var o = AC.createOscillator(), g = AC.createGain(); o.type = "sine"; o.frequency.value = n[0];
+      g.gain.setValueAtTime(0.0001, t + n[1]); g.gain.exponentialRampToValueAtTime(0.35, t + n[1] + .02); g.gain.exponentialRampToValueAtTime(0.0001, t + n[1] + .5);
+      o.connect(g); g.connect(AC.destination); o.start(t + n[1]); o.stop(t + n[1] + .55); });
+  } catch(e){}
+  try { navigator.vibrate && navigator.vibrate([120, 80, 120]); } catch(e){}
+}
+var progT = null, progSeen = -1, progExpect = false;
+function progShow(p){
+  var box = $("prog"); box.hidden = false;
+  var pct = Math.max(1, Math.min(100, p.pct || 1)), wait = p.wait;
+  box.className = "prog" + (wait ? " wait" : "") + (pct >= 100 ? " done" : "");
+  box.setAttribute("aria-valuenow", wait ? 0 : pct);
+  $("prog-pct").textContent = wait ? "…" : pct + "%";
+  $("prog-fill").style.width = (wait ? 30 : pct) + "%";
+  $("prog-label").textContent = pct >= 100 ? "✅ الفحص خلص" : wait ? "GitHub بيجهّز السيرفر…" : p.stage === "publish" ? "بينشر النتايج…" : p.stage === "start" ? "بيبدأ…" : "بيفحص المنتجات…";
+  $("prog-sub").textContent = p.total && p.stage === "check" ? "اتفحص " + (p.done || 0) + " من " + p.total + " منتج" : pct >= 100 ? "البيانات اتحدّثت" : "";
+}
+async function readProgress(){
+  var topic = S.data && S.data.progress; if (!topic) return null;
+  try {
+    var res = await fetch("https://ntfy.sh/" + encodeURIComponent(topic) + "/json?poll=1&since=40m", {cache:"no-store"});
+    if (!res.ok) return null;
+    var last = null;
+    (await res.text()).split("\n").forEach(function(l){ try { var e = JSON.parse(l); if (e.event === "message") last = JSON.parse(e.message); } catch(x){} });
+    return last;
+  } catch(e){ return null; }
+}
+async function watchProgress(expect){
+  clearTimeout(progT); if (expect) { progExpect = true; progSeen = -1; progShow({wait:true}); }
+  var p = await readProgress();
+  var fresh = p && Date.now() - p.at < 25 * 60000;
+  if (fresh && p.pct < 100) { progExpect = false; progSeen = p.pct; progShow(p); $("scan").disabled = true; progT = setTimeout(function(){ watchProgress(false); }, 4000); return; }
+  if (fresh && p.pct >= 100 && (progSeen >= 0 || progExpect) ) {
+    progShow(p); progSeen = -1; progExpect = false; $("scan").disabled = false; chime();
+    try { S.data = await loadData(S.pw); freshness(); cats(); chips(); render(true); } catch(e){}
+    toast("✅ الفحص خلص — البيانات اتحدّثت");
+    setTimeout(function(){ $("prog").hidden = true; }, 6000); return;
+  }
+  if (progExpect) { progShow({wait:true}); progT = setTimeout(function(){ watchProgress(false); }, 5000); return; }
+  $("prog").hidden = true;
+}
 
 /* ── settings ── */
 function openSettings(){ $("token").value = store.get(LS.tok) || ""; $("repo-line").textContent = repo() ? "الريبو: " + repo() : ""; $("settings").showModal(); }
@@ -483,7 +564,7 @@ if (P.get("q")) { S.q = P.get("q"); $("q").value = S.q; S.filter = "all"; }
 var saved = store.get(LS.pw);
 if (saved) { $("pw").value = saved; $("lock-form").requestSubmit ? $("lock-form").requestSubmit() : $("unlock").click(); }
 else $("pw").focus();
-document.addEventListener("visibilitychange", function(){ if (!document.hidden && S.data) checkRun(false); });
+document.addEventListener("visibilitychange", function(){ if (!document.hidden && S.data) { checkRun(false); watchProgress(false); } });
 })();
 </script>
 </body>
