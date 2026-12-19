@@ -3,6 +3,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { alertsText, localDate } from './check.js';
+import { CATS } from './categories.js';
 
 const BASE = () => (process.env.NTFY_URL || 'https://ntfy.sh').replace(/\/$/, '');
 
@@ -168,7 +169,8 @@ export function changeMessage(rec, list, siteUrl = '') {
   const name = rec?.product_name || top.name || top.url;
   const brand = m.brand && !String(name).toLowerCase().includes(String(m.brand).toLowerCase()) ? ` — ${m.brand}` : '';
   const cur = rec?.currency || top.currency;
-  const lines = [`${name}${brand}`];
+  const cat = CATS[m.item_type];
+  const lines = [`${cat && m.item_type !== 'other' ? cat.emoji + ' ' : ''}${name}${brand}`];
   if (rec && rec.status !== 'error') {
     let price = `💰 ${fmt(rec.price, cur)}`;
     if (m.on_sale && m.regular_price != null) price += `  بدل ${fmt(m.regular_price, cur)} · خصم ${m.discount_pct}%`;
@@ -219,7 +221,12 @@ export function summaryMessage({ changes, records, failed = [] }, { siteUrl = ''
     ...(outS ? [{ action: 'view', label: `🔴 النافد (${outS})`, url: `${siteUrl}/?f=out` }] : []),
     ...(sale ? [{ action: 'view', label: `🔥 الخصومات (${sale})`, url: `${siteUrl}/?f=sale` }] : []),
   ] : [];
-  return { title, message: lines.join('\n'), priority: urgent ? 4 : groups.length ? 3 : 2, ...(siteUrl ? { click: `${siteUrl}/?f=changed` } : {}), actions };
+  // per category, only when more than one kind of product is followed
+  const byCat = {};
+  for (const r of records) { const k = r.metadata?.item_type; if (k) byCat[k] = (byCat[k] || 0) + 1; }
+  if (Object.keys(byCat).length > 1) lines.splice(2, 0, Object.entries(byCat).map(([k, v]) => `${CATS[k]?.emoji || ''} ${CATS[k]?.ar || k} ${v}`).join(' · '));
+  // priority 3+ = always with sound, so you hear that the check is done
+  return { title, message: lines.join('\n'), priority: urgent ? 4 : 3, ...(siteUrl ? { click: `${siteUrl}/?f=changed` } : {}), actions };
 }
 
 /** Cloud send: changed products (urgent first, max `limit`), then the summary last so it sits on top. */
