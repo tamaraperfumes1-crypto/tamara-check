@@ -149,6 +149,27 @@ password) and `notify.txt` never leave your computer.
 Tokens: the computer token needs, on that one repo only: Contents, Secrets, Pages, Actions,
 Workflows = Read and write. The phone token needs only Actions = Read and write.
 
+## Categories, whole-shop import, WhatsApp, progress
+
+- **Categories** (perfume, watch, makeup, bag, other): put a line like `[ساعات]` above links in
+  `links.txt` / `sites.txt`, or `URL | ساعات` per link; otherwise detected from breadcrumbs/name/URL.
+  Stored in `watchlist.txt` as `URL | ساعات`, carried to the cloud, shown as tabs on the dashboard.
+  eBay category: perfume by gender (config), watches 31387, bags 169291, makeup left empty (pick the
+  leaf category on the draft).
+- **Whole shops**: `sites.txt` (one shop or category page per line). `--new-run` finds all product
+  pages (Shopify `/products.json`, robots.txt sitemaps, or category pages + next links; max
+  `--site-max`, default 500), skips ones already followed, imports the rest, then moves the line to
+  `sites-done-DATE.txt`. `تقرير-DATE.txt` lists ready / needs-review / failed products; only
+  complete products go into the eBay file.
+- **Morning schedule**: several cron entries + `should-run` gate (first run of the morning wins). New
+  GitHub accounts often get scheduled runs hours late, so an external trigger (cron-job.org or an
+  iPhone Shortcut) calling `workflow_dispatch` with `inputs.daily=true` at 06:45 is recommended.
+- **Progress**: the run posts `{pct}` to the silent topic `<NTFY_TOPIC>-progress`; the dashboard
+  polls it, shows 0–100 % and plays a chime when done.
+- **WhatsApp** (optional, CallMeBot, free for personal use): `setup-whatsapp.bat` stores `WA_PHONE`
+  and `WA_APIKEY` as GitHub secrets; the run sends the summary there too. The message text passes
+  through CallMeBot's servers.
+
 ## Daily presets
 
 `run-daily.bat` runs two presets:
@@ -201,7 +222,7 @@ Keep selectors attribute-based (`[data-product-title]`, `itemprop`) rather than 
 npm test        # node:test, no network needed
 ```
 
-Covered today (38 tests, incl. a simulated month of daily runs and sale-price detection):
+Covered today (42 tests, incl. a simulated month of daily runs and sale-price detection):
 
 - **Unit**: price parsing across formats and currencies, `srcset` selection, image dedupe/filtering, volume parsing
 - **Fixtures**: JSON-LD page, gift set with HTML-encoded description (notes/size/gender), eBay drafts output, page with no structured data (heuristics), empty JS shell (partial record, no crash), site-module override, CSV escaping and formula-injection guard
