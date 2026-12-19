@@ -1,10 +1,20 @@
 # TAMARA daily supplier check — runs on GitHub's computers, your PC can stay off.
-# Every morning 07:00 Kuwait time + whenever you press «افحص دلوقتي» on the phone.
+# Morning: several triggers (GitHub often starts scheduled runs late on new accounts);
+# the first one that runs does the check, the others see "already done today" and stop in seconds.
+# Manual: «افحص دلوقتي» on the phone dashboard.
 name: check
 on:
   schedule:
-    - cron: '0 4 * * *'        # 04:00 UTC = 07:00 Kuwait
-  workflow_dispatch: {}
+    - cron: '37 3 * * *'       # 06:37 Kuwait
+    - cron: '13 4 * * *'       # 07:13 Kuwait (backup)
+    - cron: '7 5 * * *'        # 08:07 Kuwait (backup)
+    - cron: '23 6 * * *'       # 09:23 Kuwait (backup)
+  workflow_dispatch:
+    inputs:
+      daily:
+        description: 'Morning check (skipped if today''s is already done)'
+        type: boolean
+        default: false
 permissions:
   contents: write              # only for the tiny keep-alive commit
   pages: write
@@ -19,26 +29,40 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      DATA_PASSWORD: ${{ secrets.DATA_PASSWORD }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      WA_PHONE: ${{ secrets.WA_PHONE }}
+      WA_APIKEY: ${{ secrets.WA_APIKEY }}
+      DAILY_INPUT: ${{ inputs.daily }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci --no-audit --no-fund
-      - name: Browser for shops that need JavaScript
+      - id: gate
+        name: Already checked this morning?
+        run: node src/cloud.js should-run
+      - if: steps.gate.outputs.skip != 'true'
+        run: npm ci --no-audit --no-fund
+      - if: steps.gate.outputs.skip != 'true'
+        name: Browser for shops that need JavaScript
         run: npx playwright install --with-deps chromium
         continue-on-error: true
-      - name: Check all products
+      - if: steps.gate.outputs.skip != 'true'
+        name: Check all products
         run: node src/cloud.js run
-        env:
-          DATA_PASSWORD: ${{ secrets.DATA_PASSWORD }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.gate.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: _site
-      - id: deploy
+      - if: steps.gate.outputs.skip != 'true'
+        id: deploy
         uses: actions/deploy-pages@v4
+      - if: steps.gate.outputs.skip != 'true'
+        name: Tell the dashboard it is finished (100%)
+        run: node src/cloud.js progress 100 done
       - name: Keep the daily schedule alive (GitHub pauses it after 60 quiet days)
         run: |
           last=$(git log -1 --format=%ct)
