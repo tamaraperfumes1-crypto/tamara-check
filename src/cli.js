@@ -29,6 +29,8 @@ Options:
       --archive-input <dir>   After the run, move the input links to <dir>/links-done-DATE.txt and empty the input file
       --notify-file <file>    Send the daily check result to your phone (ntfy topic inside the file)
       --setup-notify <file>   Create a private ntfy topic in <file> and send a test notification
+      --sites <file>          Whole shops / category pages (one per line): find all their products and add them
+      --site-max <n>          Max products taken from one shop link (default 500)
       --new-run               Daily step 1: links.txt -> folder «منتجات جديدة» (eBay file + data), links move to watchlist.txt
       --check-run             Daily step 2: watchlist.txt -> folder «الفحص اليومي» (one JSON + one Excel file per day),
                               compares with the previous day, phone notification + Windows popup
@@ -65,6 +67,9 @@ const { values, positionals } = parseArgs({
     'setup-notify': { type: 'string' },
     'new-run': { type: 'boolean', default: false },
     'check-run': { type: 'boolean', default: false },
+    sites: { type: 'string' },
+    'site-max': { type: 'string', default: '500' },
+    report: { type: 'string' },
     mode: { type: 'string', short: 'm', default: 'auto' },
     delay: { type: 'string', short: 'd' },
     'user-agent': { type: 'string' },
@@ -89,6 +94,8 @@ const NEW_DIR = 'منتجات جديدة', CHECK_DIR = 'الفحص اليومي'
     values['json-out'] ??= join(NEW_DIR, `new-${D}.json`);
     values['add-to-watchlist'] ??= 'watchlist.txt';
     values['archive-input'] ??= NEW_DIR;
+    if (existsSync('sites.txt')) values.sites ??= 'sites.txt';
+    values.report ??= join(NEW_DIR, `تقرير-${D}.txt`);
   }
   if (values['check-run']) {
     values.input ??= 'watchlist.txt'; values.format = 'none'; values.purpose = 'check';
@@ -112,12 +119,29 @@ if (values['setup-notify']) {
     process.exit(0);
   } catch (e) { process.stderr.write(`Could not send the test notification: ${e.message}\nTopic saved: ${topic}\n`); process.exit(1); }
 }
+const catOf = new Map();   // url -> category chosen by hand ([ساعات] header or "URL | ساعات")
 if (values.input) {
-  const { readFile } = await import('node:fs/promises');
-  const lines = (await readFile(values.input, 'utf8')).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-  positionals.push(...lines);
+  const { readEntries } = await import('./watchlist.js');
+  for (const e of await readEntries(values.input)) { positionals.push(e.url); if (e.cat) catOf.set(e.url, e.cat); }
 }
-if (values.input && !positionals.length && !values.help) {
+const siteLines = [];
+if (values.sites) {   // whole shops: find their product pages first
+  const { readEntries, readList, normalizeUrl } = await import('./watchlist.js');
+  const { discoverProducts } = await import('./discover.js');
+  const known = new Set([...(await readList('watchlist.txt')), ...positionals].map(normalizeUrl));
+  const max = Math.max(1, parseInt(values['site-max'], 10) || 500);
+  for (const e of await readEntries(values.sites)) {
+    siteLines.push(e);
+    logger.info('looking for products in shop link', { site: e.url });
+    try {
+      const { urls } = await discoverProducts(e.url, { max, userAgent: values['user-agent'] || config.userAgent, allowLocal: values['allow-local'], log: (m) => logger.info(m.trim()) });
+      let added = 0;
+      for (const u of urls) { if (known.has(u)) continue; known.add(u); positionals.push(u); if (e.cat) catOf.set(u, e.cat); added++; }
+      logger.info('shop link done', { site: e.url, found: urls.length, new: added });
+    } catch (err) { logger.error('shop link failed', { site: e.url, error: err.message }); e.error = err.message; }
+  }
+}
+if ((values.input || values.sites) && !positionals.length && !values.help) {
   logger.info('no links in input file, nothing to do', { file: values.input });
   if (!values['compare-latest']) process.exit(0);
 }
@@ -153,8 +177,10 @@ for (const url of positionals) {
       lang: String(values.lang || 'en').toLowerCase(),
       purpose: values.purpose === 'check' ? 'check' : 'new',
     });
+    const { detectCategory } = await import('./categories.js');
+    rec.metadata = { ...rec.metadata, item_type: catOf.get(url) || detectCategory(rec) };
     records.push(rec);
-    logger.info('extracted', { url, status: rec.status, warnings: rec.warnings });
+    logger.info('extracted', { url, status: rec.status, type: rec.metadata.item_type, warnings: rec.warnings });
   } catch (err) {
     failures++;
     logger.error(err instanceof ComplianceError ? 'blocked by compliance check' : 'extraction failed',
@@ -169,7 +195,28 @@ if (values['compare-latest']) {
   previous = (await latestRun(values['compare-latest'], values['json-out'])) || (await latestRun('output', values['json-out']));
 }
 if (records.length || failed.length) {
-  if (records.length && values.format !== 'none') await emit(records, {
+  // only complete products go into the eBay file; the rest are listed in the report with what is missing
+  const missing = (r) => [!r.product_name && 'الاسم', !(r.image_urls || []).length && 'الصور', !(r.metadata?.brand || values.brand) && 'البراند'].filter(Boolean);
+  const ready = values.format === 'ebay' ? records.filter((r) => !missing(r).includes('الاسم') && (!values.images || r.image_urls?.length)) : records;
+  if (values.report) {
+    const { writeFile } = await import('node:fs/promises');
+    const { CATS } = await import('./categories.js');
+    const okSet = new Set(ready);
+    const line = (r) => `${CATS[r.metadata?.item_type]?.emoji || '📦'} ${r.product_name || '(بدون اسم)'}${missing(r).length ? `   ← ناقص: ${missing(r).join('، ')}` : ''}\r\n   ${r.source_url}`;
+    const byCat = {}; for (const r of records) byCat[r.metadata?.item_type || 'other'] = (byCat[r.metadata?.item_type || 'other'] || 0) + 1;
+    const txt = [
+      `تقرير المنتجات الجديدة — ${new Date().toLocaleString('ar-EG-u-nu-latn', { timeZone: 'Asia/Kuwait' })}`,
+      `✅ جاهز لـ eBay: ${ready.length}   ⚠️ محتاج مراجعة: ${records.length - ready.length}   ❌ ماتقراش: ${failed.length}`,
+      `الأقسام: ${Object.entries(byCat).map(([k, n]) => `${CATS[k]?.ar || k} ${n}`).join(' · ')}`,
+      ...siteLines.map((e) => `🏬 ${e.url}${e.error ? `  ← ماقدرتش أقرا الموقع: ${e.error}` : ''}`),
+      '', '— جاهز (في ملف eBay) —', ...records.filter((r) => okSet.has(r)).map(line),
+      '', '— محتاج مراجعة (مش في ملف eBay — كمّله بإيدك أو من TAMARA) —', ...records.filter((r) => !okSet.has(r)).map(line),
+      '', '— ماتقراش (هيتجرب تاني بكرة) —', ...failed.map((f) => `❌ ${f.source_url}\r\n   ${f.error}`), '',
+    ].join('\r\n');
+    await writeFile(values.report, '\uFEFF' + txt, 'utf8');
+    logger.info('report written', { file: values.report, ready: ready.length, review: records.length - ready.length, failed: failed.length });
+  }
+  if (ready.length && values.format !== 'none') await emit(ready, {
     format: values.format, out: values.out, append: values.append,
     ebay: { brand: values.brand, price, quantity, images: values.images },
   });
@@ -221,7 +268,7 @@ if (values['compare-latest']) {
 }
 if (values['add-to-watchlist']) {
   const { addToWatchlist } = await import('./watchlist.js');
-  const added = await addToWatchlist(values['add-to-watchlist'], records.map((r) => r.source_url));
+  const added = await addToWatchlist(values['add-to-watchlist'], records.map((r) => r.source_url), Object.fromEntries(records.map((r) => [r.source_url, r.metadata?.item_type])));
   logger.info('watchlist updated', { file: values['add-to-watchlist'], added });
 }
 if (values['archive-input'] && values.input) {
@@ -229,5 +276,16 @@ if (values['archive-input'] && values.input) {
   const { localDate } = await import('./check.js');
   const r = await archiveInput(values.input, values['archive-input'], localDate(), records.map((x) => x.source_url));
   logger.info('done links moved out of the input file; failed ones kept for tomorrow', r);
+}
+if (values.sites && siteLines.length) {   // a shop link is imported once; it moves to the archive
+  const { writeFile, appendFile } = await import('node:fs/promises');
+  const { localDate } = await import('./check.js');
+  const { join } = await import('node:path');
+  const { CATS } = await import('./categories.js');
+  const done = siteLines.filter((e) => !e.error), again = siteLines.filter((e) => e.error);
+  const fmt = (e) => (e.cat ? `${e.url} | ${CATS[e.cat].ar}` : e.url);
+  if (done.length) await appendFile(join(values['archive-input'] || '.', `sites-done-${localDate()}.txt`), done.map(fmt).join('\r\n') + '\r\n', 'utf8');
+  await writeFile(values.sites, '# Whole shops or category pages: ALL their products are imported once (eBay file + daily check).\r\n# Optional category line above the links: [عطور] [ساعات] [مكياج] [شنط]\r\n' +
+    (again.length ? '# Could not be read last time, will be tried again:\r\n' + again.map(fmt).join('\r\n') + '\r\n' : ''), 'utf8');
 }
 process.exit(failures && !records.length ? 2 : 0);
