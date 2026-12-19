@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { join, dirname, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encryptJson, decryptJson } from './crypto.js';
+import * as NOTIFY_MOD from './notify.js';
 import dns from 'node:dns';
 import net from 'node:net';
 
@@ -35,7 +36,7 @@ export function itemToRecord(it) {
   return {
     source_url: it.u, product_name: it.n, price: it.p ?? null, currency: it.cur || null,
     status: it.err ? 'error' : 'ok', error: it.err || undefined, image_urls: it.img ? [it.img] : [],
-    metadata: { brand: it.b || null, stock_status: it.s || 'unknown', regular_price: it.rp ?? null, on_sale: !!it.sale, discount_pct: it.pct ?? null },
+    metadata: { item_type: it.cat || null, brand: it.b || null, stock_status: it.s || 'unknown', regular_price: it.rp ?? null, on_sale: !!it.sale, discount_pct: it.pct ?? null },
   };
 }
 
@@ -52,6 +53,7 @@ export function buildSnapshot(records, failed, changes, prev, when = new Date())
     const types = chg.get(r.source_url) || [];
     items.push({
       u: r.source_url, n: r.product_name || o?.n || '', b: m.brand || o?.b || '', img: (r.image_urls || []).find((x) => /^https:/i.test(x)) || o?.img || '',
+      cat: m.item_type || o?.cat || 'other',
       p: r.price ?? null, rp: m.on_sale ? m.regular_price ?? null : null, cur: r.currency || o?.cur || '', s: m.stock_status || 'unknown',
       sale: !!m.on_sale, pct: m.on_sale ? m.discount_pct ?? null : null,
       chg: types, since: types.length ? day : o?.since || day, first: o?.first || day,
@@ -62,16 +64,86 @@ export function buildSnapshot(records, failed, changes, prev, when = new Date())
     const o = old.get(f.source_url);
     const types = chg.get(f.source_url) || [];
     items.push({ ...(o || { u: f.source_url, n: '', b: '', img: '', p: null, rp: null, cur: '', s: 'unknown', sale: false, pct: null, first: day, h: [] }),
-      err: String(f.error || 'error').slice(0, 160), chg: types, since: types.length ? day : o?.since || day, was: o ? { p: o.p, rp: o.rp, s: o.s, sale: o.sale } : null });
+      cat: f.item_type || o?.cat || 'other', err: String(f.error || 'error').slice(0, 160), chg: types, since: types.length ? day : o?.since || day, was: o ? { p: o.p, rp: o.rp, s: o.s, sale: o.sale } : null });
   }
   const count = (fn) => items.filter(fn).length;
   return {
-    v: 1, checked_at: when.toISOString(), day,
+    v: 1, checked_at: when.toISOString(), day, progress: progressTopic(process.env.NTFY_TOPIC),
     totals: { all: items.length, in: count((i) => !i.err && i.s === 'in_stock'), out: count((i) => !i.err && i.s === 'out_of_stock'),
       sale: count((i) => !i.err && i.sale), changed: count((i) => i.chg.length), errors: count((i) => i.err) },
     items,
   };
 }
+
+// ───────────────────────────── progress (0–100%) for the phone dashboard ─────────────────────────────
+// Sent to a second, silent ntfy topic (your phone is not subscribed to it, so no notification);
+// the dashboard reads it to draw the progress bar. Only numbers go there, never product data.
+export const progressTopic = (topic) => (topic ? `${topic}-progress` : '');
+export async function sendProgress(pct, extra = {}) {
+  const topic = progressTopic(process.env.NTFY_TOPIC);
+  if (!topic) return;
+  const base = (process.env.NTFY_URL || 'https://ntfy.sh').replace(/\/$/, '');
+  try {
+    await fetch(`${base}/`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({ topic, priority: 1, message: JSON.stringify({ pct: Math.round(pct), at: Date.now(), run: process.env.GITHUB_RUN_ID || '', ...extra }) }) });
+  } catch { /* progress is nice-to-have */ }
+}
+
+// ───────────────────────────── WhatsApp (CallMeBot, free for personal use) ─────────────────────────────
+export function whatsappText({ changes, records, failed = [] }, { siteUrl = '', when = new Date(), manual = false } = {}) {
+  const { groupChanges, EVENT } = NOTIFY_MOD;
+  const byUrl = new Map([...records, ...failed].map((r) => [r.source_url, r]));
+  const groups = groupChanges(changes);
+  const day = when.toLocaleDateString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long', timeZone: 'Asia/Kuwait' });
+  const time = when.toLocaleTimeString('ar-EG-u-nu-latn', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kuwait' });
+  const total = records.length + failed.length;
+  const inS = records.filter((r) => r.metadata?.stock_status === 'in_stock').length;
+  const outS = records.filter((r) => r.metadata?.stock_status === 'out_of_stock').length;
+  const sale = records.filter((r) => r.metadata?.on_sale).length;
+  const money = (n, c) => (typeof n === 'number' ? `${n.toFixed(/KWD|BHD|OMR/i.test(c || '') ? 3 : 2)} ${c || ''}`.trim() : '—');
+  const lines = [`*TAMARA · ${manual ? 'فحص يدوي' : 'فحص الصبح'}* — ${day} ${time}`,
+    groups.length ? `${groups.length} منتج اتغيّر من ${total}` : `✅ مفيش تغيير — اتفحص ${total} منتج`,
+    `📦 متاح ${inS} · غير متاح ${outS} · خصم ${sale}`];
+  const order = ['out_of_stock', 'removed', 'sale_started', 'back_in_stock', 'price_up', 'price_down', 'sale_ended', 'error'];
+  for (const t of order) {
+    const gs = groups.filter((g) => g[0].type === t);
+    if (!gs.length) continue;
+    lines.push('', `*${EVENT[t].head({ pct: '' }).replace(/\s+%?$/, '')} (${gs.length})*`);
+    for (const g of gs.slice(0, 8)) {
+      const r = byUrl.get(g[0].url) || {}, m = r.metadata || {};
+      let l = `• ${r.product_name || g[0].name || g[0].url}`;
+      if (typeof r.price === 'number') l += ` — ${money(r.price, r.currency)}`;
+      if (m.on_sale && m.regular_price != null) l += ` بدل ${money(m.regular_price, r.currency)} (خصم ${m.discount_pct}%)`;
+      else { const pc = g.find((c) => c.type === 'price_up' || c.type === 'price_down'); if (pc) l += ` (كان ${money(pc.before, r.currency)})`; }
+      lines.push(l);
+    }
+    if (gs.length > 8) lines.push(`… و${gs.length - 8} كمان`);
+  }
+  if (siteUrl) lines.push('', `📊 اللوحة: ${siteUrl}/?f=changed`);
+  let text = lines.join('\n');
+  if (text.length > 1800) text = text.slice(0, 1750) + `\n…\n📊 ${siteUrl}/?f=changed`;
+  return text;
+}
+export async function sendWhatsApp(text, { phone = process.env.WA_PHONE, apikey = process.env.WA_APIKEY, fetchImpl = fetch } = {}) {
+  if (!phone || !apikey) return false;
+  const base = (process.env.CALLMEBOT_URL || 'https://api.callmebot.com').replace(/\/$/, '');
+  const url = `${base}/whatsapp.php?phone=${encodeURIComponent(phone)}&apikey=${encodeURIComponent(apikey)}&text=${encodeURIComponent(text)}`;
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(30000) });
+  const body = await res.text();
+  const plain = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!res.ok || !/queued|sent|success/i.test(plain)) throw new Error(`WhatsApp (CallMeBot) answered: ${plain.slice(0, 160) || res.status}`);
+  return true;
+}
+
+// ───────────────────────────── daily guard: one morning check per day ─────────────────────────────
+// GitHub may start a scheduled run late or twice; several morning triggers exist, the first one wins.
+const kuwait = (d) => new Date(d.getTime() + 3 * 3600e3);
+export function alreadyCheckedToday(prev, now = new Date()) {
+  if (!prev?.checked_at) return false;
+  const p = kuwait(new Date(prev.checked_at)), n = kuwait(now);
+  return p.toISOString().slice(0, 10) === n.toISOString().slice(0, 10) && p.getUTCHours() >= 5;   // a check after 05:00 Kuwait today
+}
+const isDailyTrigger = () => process.env.GITHUB_EVENT_NAME === 'schedule' || String(process.env.DAILY_INPUT || '') === 'true';
 
 // ───────────────────────────── run (GitHub Actions) ─────────────────────────────
 function siteUrlFromEnv() {
@@ -91,7 +163,7 @@ async function fetchPrevious(siteUrl, password) {
 }
 
 /** Different shops are checked in parallel; each shop still gets one request every few seconds. */
-async function checkAll(urls, { scrapeProduct, limiter, userAgent, parallelHosts = 4, log = console.log }) {
+async function checkAll(urls, { scrapeProduct, limiter, userAgent, parallelHosts = 4, log = console.log, onProgress = null }) {
   const byHost = new Map();
   for (const u of urls) { let h = 'x'; try { h = new URL(u).host; } catch {} (byHost.get(h) || byHost.set(h, []).get(h)).push(u); }
   const queues = [...byHost.values()].sort((a, b) => b.length - a.length);
@@ -100,6 +172,7 @@ async function checkAll(urls, { scrapeProduct, limiter, userAgent, parallelHosts
   const worker = async () => {
     for (let q; (q = queues.shift());) {
       for (const url of q) {
+        if (onProgress) onProgress(done, urls.length);
         try { records.push(await scrapeProduct(url, { mode: process.env.CHECK_MODE || 'auto', limiter, userAgent, purpose: 'check', allowLocal: process.env.ALLOW_LOCAL === '1' })); }
         catch (e) { failed.push({ source_url: url, status: 'error', error: e.message, extracted_at: new Date().toISOString() }); }
         if (++done % 25 === 0 || done === urls.length) log(`checked ${done}/${urls.length}`);
@@ -112,12 +185,26 @@ async function checkAll(urls, { scrapeProduct, limiter, userAgent, parallelHosts
   return { records: records.sort(by), failed: failed.sort(by) };
 }
 
+/** Before installing anything: should this run go ahead? (writes skip=true for the workflow) */
+export async function cloudShouldRun({ now = new Date() } = {}) {
+  let skip = false;
+  if (isDailyTrigger()) {
+    const prev = await fetchPrevious(siteUrlFromEnv(), process.env.DATA_PASSWORD);
+    skip = alreadyCheckedToday(prev, now);
+    console.log(skip ? `today's morning check already done (${prev.checked_at}) — skipping this one` : 'morning check: go');
+  }
+  if (!skip) await sendProgress(2, { stage: 'start' });
+  if (process.env.GITHUB_OUTPUT) await (await import('node:fs/promises')).appendFile(process.env.GITHUB_OUTPUT, `skip=${skip}\n`);
+  return !skip;
+}
+
 export async function cloudRun({ cwd = process.cwd(), out = '_site', now = new Date() } = {}) {
   const password = process.env.DATA_PASSWORD;
   if (!password) throw new Error('DATA_PASSWORD secret is missing');
   const siteUrl = siteUrlFromEnv();
   const watch = JSON.parse(await readFile(join(cwd, WATCH_ENC), 'utf8'));
-  const urls = (await decryptJson(watch, password)).urls || [];
+  const list = await decryptJson(watch, password);
+  const urls = list.urls || [], cats = list.cats || {};
   console.log(`watchlist: ${urls.length} products`);
 
   const { scrapeProduct } = await import('./scrape.js');
@@ -128,8 +215,14 @@ export async function cloudRun({ cwd = process.cwd(), out = '_site', now = new D
   const prev = await fetchPrevious(siteUrl, password);
   console.log(prev ? `previous check: ${prev.checked_at} (${prev.items.length} products)` : 'first check (nothing to compare with)');
 
-  const { records, failed } = await checkAll(urls, { scrapeProduct, limiter: new RateLimiter(Number(process.env.MIN_DELAY_MS) || 3000), userAgent });
+  await sendProgress(8, { stage: 'check', done: 0, total: urls.length });
+  let lastPct = 8;
+  const { records, failed } = await checkAll(urls, { scrapeProduct, limiter: new RateLimiter(Number(process.env.MIN_DELAY_MS) || 3000), userAgent,
+    onProgress: (done, total) => { const pct = 8 + Math.floor((done / Math.max(1, total)) * 84); if (pct >= lastPct + 3 || done === total) { lastPct = pct; sendProgress(pct, { stage: 'check', done, total }); } } });
   const changes = prev ? compareRuns(prev.items.map(itemToRecord), [...records, ...failed]) : [];
+  const { detectCategory } = await import('./categories.js');
+  for (const r of records) r.metadata = { ...r.metadata, item_type: cats[r.source_url] || detectCategory(r) };
+  for (const f of failed) f.item_type = cats[f.source_url] || null;
   const snap = buildSnapshot(records, failed, changes, prev, now);
   console.log(`done: ${records.length} ok, ${failed.length} failed, ${changes.length} changes`);
 
@@ -138,6 +231,7 @@ export async function cloudRun({ cwd = process.cwd(), out = '_site', now = new D
   for (const f of await readdir(site)) await copyFile(join(site, f), join(cwd, out, f));
   await writeFile(join(cwd, out, 'data.enc'), JSON.stringify(await encryptJson(snap, password)));
   await writeFile(join(cwd, out, '.nojekyll'), '');
+  await sendProgress(95, { stage: 'publish', total: urls.length });
 
   const topic = process.env.NTFY_TOPIC;
   if (topic) {
@@ -148,6 +242,10 @@ export async function cloudRun({ cwd = process.cwd(), out = '_site', now = new D
       });
       console.log(`phone notifications sent: ${n}`);
     } catch (e) { console.warn('phone notification failed:', e.message); }
+  }
+  if (process.env.WA_PHONE && process.env.WA_APIKEY) {
+    try { await sendWhatsApp(whatsappText({ changes, records, failed }, { siteUrl, when: now, manual: process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && !isDailyTrigger() })); console.log('WhatsApp message sent'); }
+    catch (e) { console.warn('WhatsApp failed:', e.message); }
   }
   return { snap, changes };
 }
@@ -205,14 +303,16 @@ async function putFile(cfg, path, buf, message) {
 export async function cloudSync({ cfgFile = 'cloud.txt', watchFile = 'watchlist.txt', log = console.log } = {}) {
   const cfg = await readCloudFile(cfgFile);
   if (!cfg) { log('cloud not set up yet (run setup-cloud.bat) — skipped'); return null; }
-  const { readList } = await import('./watchlist.js');
-  const urls = existsSync(watchFile) ? await readList(watchFile) : [];
-  const box = await encryptJson({ urls, updated: new Date().toISOString() }, cfg.password);
+  const { readEntries } = await import('./watchlist.js');
+  const entries = existsSync(watchFile) ? await readEntries(watchFile) : [];
+  const urls = entries.map((e) => e.url);
+  const cats = Object.fromEntries(entries.filter((e) => e.cat).map((e) => [e.url, e.cat]));
+  const box = await encryptJson({ urls, cats, updated: new Date().toISOString() }, cfg.password);
   // re-encrypting changes the bytes every time, so only upload when the list itself changed
   try {
     const cur = await gh(cfg, 'GET', `/repos/${cfg.repo}/contents/${WATCH_ENC}`);
     const old = await decryptJson(JSON.parse(Buffer.from(cur.content, 'base64').toString('utf8')), cfg.password);
-    if (JSON.stringify(old.urls) === JSON.stringify(urls)) { log(`cloud watchlist already up to date (${urls.length} products)`); return { urls: urls.length, uploaded: false }; }
+    if (JSON.stringify([old.urls, old.cats || {}]) === JSON.stringify([urls, cats])) { log(`cloud watchlist already up to date (${urls.length} products)`); return { urls: urls.length, uploaded: false }; }
   } catch (e) { if (e.status && e.status !== 404) throw e; }
   await putFile(cfg, WATCH_ENC, JSON.stringify(box), `watchlist: ${urls.length} products`);
   log(`cloud watchlist updated: ${urls.length} products`);
@@ -322,12 +422,37 @@ export async function cloudSetup({ cfgFile = 'cloud.txt', ask, log = console.log
   return { site };
 }
 
+/** One-time: WhatsApp number + CallMeBot key -> test message -> saved as GitHub secrets. */
+export async function whatsappSetup({ cfgFile = 'cloud.txt', ask, log = console.log } = {}) {
+  const cfg = await readCloudFile(cfgFile);
+  if (!cfg) throw new Error('run setup-cloud.bat first');
+  let phone = (await ask('Your WhatsApp number with country code (example: +96512345678): ')).replace(/[^\d+]/g, '');
+  if (phone.startsWith('00')) phone = '+' + phone.slice(2);
+  if (!phone.startsWith('+')) phone = '+' + phone;
+  if (!/^\+\d{8,15}$/.test(phone)) throw new Error(`that number looks wrong: ${phone}`);
+  const apikey = (await ask('The apikey CallMeBot sent you on WhatsApp: ')).replace(/\D/g, '');
+  if (!apikey) throw new Error('no apikey — send "I allow callmebot to send me messages" to CallMeBot first');
+  log('sending a test message ...');
+  await sendWhatsApp('*TAMARA* ✅ رسايل الواتساب شغالة — من بكرة هيوصلك هنا ملخص الفحص كل صبح.', { phone, apikey });
+  await setSecret(cfg, 'WA_PHONE', phone);
+  await setSecret(cfg, 'WA_APIKEY', apikey);
+  log('DONE — check WhatsApp for the test message. The daily summary will come there too.');
+}
+
 // ───────────────────────────── CLI ─────────────────────────────
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === (await import('node:path')).resolve(process.argv[1]);
 if (isMain) {
   const cmd = process.argv[2];
   try {
-    if (cmd === 'run') await cloudRun();
+    if (cmd === 'should-run') await cloudShouldRun();
+    else if (cmd === 'run') await cloudRun();
+    else if (cmd === 'progress') await sendProgress(Number(process.argv[3]) || 100, { stage: process.argv[4] || 'done' });
+    else if (cmd === 'whatsapp') {
+      const rl = (await import('node:readline')).createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY });
+      const lines = rl[Symbol.asyncIterator]();
+      const ask = async (q) => { process.stdout.write(q); const r = await lines.next(); if (r.done) throw new Error('cancelled'); return r.value; };
+      try { await whatsappSetup({ ask }); } finally { rl.close(); }
+    }
     else if (cmd === 'sync') await cloudSync();
     else if (cmd === 'setup') {
       const rl = (await import('node:readline')).createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY });
