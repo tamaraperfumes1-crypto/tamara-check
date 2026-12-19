@@ -6,6 +6,11 @@
 // never copied from the source page's marketing text.
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
+import { detectCategory } from './categories.js';
+
+// eBay.com leaf categories for the non-perfume types (perfume uses config.ebayCategories by gender).
+// Makeup has many leaf categories (lipstick, mascara, ...): left empty so you pick it on the draft.
+export const EBAY_TYPE_CATEGORY = { watch: 31387, bag: 169291, makeup: null, other: null };
 
 export const EBAY_INFO_ROWS = [
   ['#INFO', 'Version=0.0.2', 'Template= eBay-draft-listings-template_US'],
@@ -63,8 +68,9 @@ export function buildTitle(rec, brand) {
 export function buildDescription(rec, brand) {
   const m = rec.metadata || {};
   const n = m.fragrance_notes || {};
+  const isPerfume = (m.item_type || detectCategory(rec)) === 'perfume';
   const specs = [
-    ['Brand', brand], ['Product', rec.product_name], ['Size', m.volume], ['Type', m.concentration],
+    ['Brand', brand], ['Product', rec.product_name], ['Size', isPerfume ? m.volume : null], ['Type', m.concentration], ['Model', m.mpn],
     ['Gender', GENDER_WORD[detectGender(rec)]], ['Fragrance family', m.fragrance_family],
   ].filter(([, v]) => v);
   const notes = [['Top notes', n.top], ['Heart notes', n.heart], ['Base notes', n.base]].filter(([, v]) => v?.length);
@@ -74,7 +80,7 @@ export function buildDescription(rec, brand) {
     notes.length ? `<h3>Fragrance notes</h3><ul>${notes.map(([k, v]) => `<li><b>${esc(k)}:</b> ${esc(v.join(', '))}</li>`).join('')}</ul>` : '',
     rec.ingredients ? `<h3>Ingredients</h3><p>${esc(rec.ingredients)}</p>` : '',
     '<p>Brand new in original packaging. 100% authentic.</p>',
-    '<p>Perfume contains alcohol and is shipped according to carrier rules for flammable liquids.</p>',
+    (m.item_type || detectCategory(rec)) === 'perfume' ? '<p>Perfume contains alcohol and is shipped according to carrier rules for flammable liquids.</p>' : '',
   ].join('');
 }
 
@@ -82,11 +88,12 @@ export function toEbayRow(rec, { brand, price, quantity = 1, images = false } = 
   const m = rec.metadata || {};
   const b = m.brand || brand || '';
   const gender = detectGender(rec);
-  const category = config.ebayCategories[gender] ?? config.ebayCategories.unisex;
+  const type = m.item_type || detectCategory(rec);
+  const category = type === 'perfume' ? config.ebayCategories[gender] ?? config.ebayCategories.unisex : EBAY_TYPE_CATEGORY[type] ?? '';
   const sku = m.sku || `PX-${createHash('sha1').update(rec.source_url).digest('hex').slice(0, 8).toUpperCase()}`;
   const photos = images ? (rec.image_urls || []).filter((u) => u.startsWith('https://')).slice(0, 12).join('|') : '';
   return [
-    'Draft', sku, String(category), buildTitle(rec, b), m.gtin || 'Does not apply',
+    'Draft', sku, category === '' ? '' : String(category), buildTitle(rec, b), m.gtin || 'Does not apply',
     price != null ? String(price) : '', String(quantity), photos, 'NEW', buildDescription(rec, b), 'FixedPrice',
   ];
 }
