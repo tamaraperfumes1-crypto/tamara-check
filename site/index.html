@@ -221,7 +221,7 @@ dialog::backdrop{background:rgba(10,8,6,.45)}
   <div class="sheet">
     <div class="grab" aria-hidden="true"></div>
     <h2 id="set-h">زرار «افحص دلوقتي»</h2>
-    <p class="help">عشان الزرار يشغّل الفحص على GitHub، محتاج «مفتاح» مرة واحدة بس على التليفون ده.</p>
+    <p class="help">الأسهل: شغّل <b>setup-button</b> على الكمبيوتر مرة واحدة، والزرار هنا بيشتغل لوحده من غير ما تلصق حاجة. الخانة دي للي عايز يحط المفتاح بإيده بس.</p>
     <ol class="steps">
       <li>افتح <bdi>github.com/settings/personal-access-tokens</bdi> ودوس <bdi><b>Generate new token</b></bdi>.</li>
       <li>في <bdi>Repository access</bdi> اختار الريبو بتاعك بس.</li>
@@ -451,15 +451,17 @@ function repo(){
   var seg = location.pathname.split("/").filter(Boolean)[0];
   return m[1] + "/" + (seg && !/\./.test(seg) ? seg : location.hostname);
 }
+/* the button token: the one saved on this phone, else the one that comes inside your encrypted data (setup-button.bat) */
+function tok(){ return store.get(LS.tok) || (S.data && S.data.trigger) || ""; }
 function gh(method, path, body){
   return fetch("https://api.github.com/repos/" + repo() + path, {method:method, cache:"no-store",
-    headers:{"Authorization":"Bearer " + store.get(LS.tok), "Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28"},
+    headers:{"Authorization":"Bearer " + tok(), "Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28"},
     body: body ? JSON.stringify(body) : undefined});
 }
 function runBox(kind, html){ var r = $("run"); r.hidden = !html; r.className = "run" + (kind ? " " + kind : ""); r.innerHTML = html || ""; }
 var pollT = null, startedAt = 0;
 async function checkRun(fromButton){
-  if (!store.get(LS.tok) || !repo()) return;
+  if (!tok() || !repo()) return;
   clearTimeout(pollT);
   try {
     var res = await gh("GET", "/actions/workflows/check.yml/runs?per_page=1");
@@ -484,13 +486,16 @@ async function checkRun(fromButton){
 }
 $("scan").addEventListener("click", async function(){
   if (!repo()) { toast("الزرار بيشتغل من رابط github.io بس"); return; }
-  if (!store.get(LS.tok)) { openSettings(); return; }
+  if (!tok()) { openSettings(); return; }
   var b = this; b.disabled = true;
   runBox("", '<span class="spin" aria-hidden="true"></span> ببدأ الفحص…');
   try {
     var res = await gh("POST", "/actions/workflows/check.yml/dispatches", {ref:"main"});
+    if (res.status === 401 && store.get(LS.tok) && S.data && S.data.trigger && store.get(LS.tok) !== S.data.trigger) {   // old key saved on the phone: use the current one
+      store.del(LS.tok); res = await gh("POST", "/actions/workflows/check.yml/dispatches", {ref:"main"});
+    }
     if (res.status === 204) { startedAt = new Date(Date.now() - 5000); toast("✓ الفحص بدأ"); runBox("", ""); unlockAudio(); watchProgress(true); setTimeout(function(){ checkRun(true); }, 6000); }
-    else { b.disabled = false; runBox("bad", res.status === 401 ? "⚠️ المفتاح غلط أو خلص — حط واحد جديد من ⚙️" : res.status === 403 || res.status === 404 ? "⚠️ المفتاح محتاج صلاحية Actions: Read and write على الريبو ده" : "⚠️ GitHub رد بـ " + res.status); }
+    else { b.disabled = false; runBox("bad", res.status === 401 ? "⚠️ المفتاح غلط أو خلص — شغّل setup-button على الكمبيوتر" : res.status === 403 || res.status === 404 ? "⚠️ المفتاح محتاج صلاحية Actions: Read and write على الريبو ده" : "⚠️ GitHub رد بـ " + res.status); }
   } catch(e){ b.disabled = false; runBox("bad", "⚠️ مفيش إنترنت؟"); }
 });
 
