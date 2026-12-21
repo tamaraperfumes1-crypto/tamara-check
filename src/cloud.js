@@ -69,6 +69,7 @@ export function buildSnapshot(records, failed, changes, prev, when = new Date())
   const count = (fn) => items.filter(fn).length;
   return {
     v: 1, checked_at: when.toISOString(), day, progress: progressTopic(process.env.NTFY_TOPIC),
+    ...(process.env.TRIGGER_TOKEN ? { trigger: process.env.TRIGGER_TOKEN } : {}),   // «Actions only» token for the phone button; inside the encrypted file
     totals: { all: items.length, in: count((i) => !i.err && i.s === 'in_stock'), out: count((i) => !i.err && i.s === 'out_of_stock'),
       sale: count((i) => !i.err && i.sale), changed: count((i) => i.chg.length), errors: count((i) => i.err) },
     items,
@@ -341,31 +342,38 @@ async function setSecret(cfg, name, value) {
   await gh(cfg, 'PUT', `/repos/${cfg.repo}/actions/secrets/${name}`, { encrypted_value: sodium.to_base64(sealed, sodium.base64_variants.ORIGINAL), key_id: key.key_id });
 }
 
+/** Read a GitHub token: from what was pasted, else the clipboard (Windows), else token.txt. Never printed. */
+export async function readTokenInteractive({ ask, log, label = 'GitHub' } = {}) {
+    const TOKEN = /github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}/;
+  const fromClipboard = async () => {   // Windows: read the token straight from what you copied
+    if (process.platform !== 'win32') return '';
+    try {
+      const { execFileSync } = await import('node:child_process');
+      return execFileSync('powershell', ['-NoProfile', '-Command', 'Get-Clipboard -Raw'], { encoding: 'utf8', timeout: 8000 });
+    } catch { return ''; }
+  };
+  const fromFile = async () => { try { return await readFile('token.txt', 'utf8'); } catch { return ''; } };
+  let token = '';
+  for (let tries = 0; !token; tries++) {
+    log(tries ? '' : '\nCopy the token on GitHub (the copy button next to it), then come back here.');
+    const raw = await ask('Press Enter to use the copied token (or paste it, then Enter): ', { secret: true });
+    if (raw == null) throw new Error('setup cancelled');
+    const found = [String(raw), await fromClipboard(), await fromFile()].map((t) => (t.match(TOKEN) || [''])[0]).find(Boolean);
+    if (found) { token = found; log(`  token found: ${token.slice(0, 15)}… (${token.length} characters)`); break; }
+    const got = String(raw).trim();
+    log(`  no GitHub token found${got ? ` (you pasted ${got.length} characters starting with "${got.slice(0, 6)}")` : ''}.`);
+    log('  Fix: on GitHub open the token -> Regenerate token -> press the copy button -> come back -> press Enter.');
+    log('  Or: paste the token into Notepad, save it as token.txt inside the product-extractor folder -> press Enter.');
+  }
+  if (existsSync('token.txt')) { const { unlink } = await import('node:fs/promises'); await unlink('token.txt').catch(() => {}); }
+  return token;
+}
+
 export async function cloudSetup({ cfgFile = 'cloud.txt', ask, log = console.log } = {}) {
   let cfg = await readCloudFile(cfgFile);
   if (!cfg) {
     const repo = (await ask('GitHub repo (example: your-name/tamara-check): ')).trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$|\/$/g, '');
-    const TOKEN = /github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}/;
-    const fromClipboard = async () => {   // Windows: read the token straight from what you copied
-      if (process.platform !== 'win32') return '';
-      try {
-        const { execFileSync } = await import('node:child_process');
-        return execFileSync('powershell', ['-NoProfile', '-Command', 'Get-Clipboard -Raw'], { encoding: 'utf8', timeout: 8000 });
-      } catch { return ''; }
-    };
-    const fromFile = async () => { try { return await readFile('token.txt', 'utf8'); } catch { return ''; } };
-    let token = '';
-    for (let tries = 0; !token; tries++) {
-      log(tries ? '' : '\nCopy the token on GitHub (the copy button next to it), then come back here.');
-      const raw = await ask('Press Enter to use the copied token (or paste it, then Enter): ', { secret: true });
-      if (raw == null) throw new Error('setup cancelled');
-      const found = [String(raw), await fromClipboard(), await fromFile()].map((t) => (t.match(TOKEN) || [''])[0]).find(Boolean);
-      if (found) { token = found; log(`  token found: ${token.slice(0, 15)}… (${token.length} characters)`); break; }
-      const got = String(raw).trim();
-      log(`  no GitHub token found${got ? ` (you pasted ${got.length} characters starting with "${got.slice(0, 6)}")` : ''}.`);
-      log('  Fix: on GitHub open tamara-pc -> Regenerate token -> press the copy button -> come back -> press Enter.');
-      log('  Or: paste the token into Notepad, save it as token.txt inside the product-extractor folder -> press Enter.');
-    }
+    const token = await readTokenInteractive({ ask, log });
     if (existsSync('token.txt')) { const { unlink } = await import('node:fs/promises'); await unlink('token.txt').catch(() => {}); }
     let password = '';
     while (password.length < 8) {
@@ -439,6 +447,35 @@ export async function whatsappSetup({ cfgFile = 'cloud.txt', ask, log = console.
   log('DONE — check WhatsApp for the test message. The daily summary will come there too.');
 }
 
+/** One-time: the small «Actions only» token for the phone button + cron-job.org, checked before it is saved. */
+export async function buttonSetup({ cfgFile = 'cloud.txt', ask, log = console.log } = {}) {
+  const cfg = await readCloudFile(cfgFile);
+  if (!cfg) throw new Error('run setup-cloud.bat first');
+  log('This is the SMALL token (tamara-phone, permission: Actions = Read and write only).');
+  const token = await readTokenInteractive({ ask, log });
+  const t = { ...cfg, token };
+  log('1/3 testing the token with GitHub ...');
+  try { await gh(t, 'GET', `/repos/${cfg.repo}/actions/workflows/check.yml`); }
+  catch (e) {
+    if (e.status === 401) throw new Error('GitHub says this token is WRONG or was regenerated. On GitHub: tamara-phone -> Regenerate token -> copy -> run this again.');
+    if (e.status === 403 || e.status === 404) throw new Error(`this token cannot see ${cfg.repo}. Make the token again: Repository access = only ${cfg.repo.split('/')[1]}, Permissions = Actions: Read and write.`);
+    throw e;
+  }
+  log('2/3 saving it for the phone dashboard ...');
+  await setSecret(cfg, 'TRIGGER_TOKEN', token);
+  log('3/3 starting a check with it ...');
+  try { await gh(t, 'POST', `/repos/${cfg.repo}/actions/workflows/check.yml/dispatches`, { ref: 'main' }); }
+  catch (e) { if (e.status === 403) throw new Error('the token can READ but not START checks: set Actions to "Read and write" (not Read-only), Regenerate, run this again.'); throw e; }
+  let copied = false;
+  if (process.platform === 'win32') {
+    try { const { execFileSync } = await import('node:child_process'); execFileSync('powershell', ['-NoProfile', '-Command', 'Set-Clipboard -Value $env:TAMARA_B'], { env: { ...process.env, TAMARA_B: `Bearer ${token}` }, timeout: 8000 }); copied = true; } catch {}
+  }
+  log('\nDONE. The token works and a check is running now.');
+  log('Phone: open the dashboard in about 5 minutes - the button works by itself (nothing to paste).');
+  log(copied ? 'cron-job.org: the line "Bearer github_pat_..." is now COPIED. Open TAMARA 7am -> ADVANCED -> Authorization -> delete the old Value -> paste -> SAVE.'
+             : 'cron-job.org: put "Bearer " + this token in Authorization -> Value, then SAVE.');
+}
+
 // ───────────────────────────── CLI ─────────────────────────────
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === (await import('node:path')).resolve(process.argv[1]);
 if (isMain) {
@@ -447,6 +484,13 @@ if (isMain) {
     if (cmd === 'should-run') await cloudShouldRun();
     else if (cmd === 'run') await cloudRun();
     else if (cmd === 'progress') await sendProgress(Number(process.argv[3]) || 100, { stage: process.argv[4] || 'done' });
+    else if (cmd === 'button') {
+      const rl = (await import('node:readline')).createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY });
+      const lines = rl[Symbol.asyncIterator]();
+      let mute = false; const orig = rl._writeToOutput?.bind(rl); if (orig) rl._writeToOutput = (str) => { if (!mute) orig(str); };
+      const ask = async (q, o = {}) => { process.stdout.write(q); mute = !!o.secret; try { const r = await lines.next(); if (r.done) throw new Error('cancelled'); return r.value; } finally { if (mute) process.stdout.write('(hidden)\n'); mute = false; } };
+      try { await buttonSetup({ ask }); } finally { rl.close(); }
+    }
     else if (cmd === 'whatsapp') {
       const rl = (await import('node:readline')).createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY });
       const lines = rl[Symbol.asyncIterator]();
