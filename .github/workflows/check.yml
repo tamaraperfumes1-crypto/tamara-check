@@ -34,6 +34,7 @@ jobs:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       WA_PHONE: ${{ secrets.WA_PHONE }}
       WA_APIKEY: ${{ secrets.WA_APIKEY }}
+      TRIGGER_TOKEN: ${{ secrets.TRIGGER_TOKEN }}
       DAILY_INPUT: ${{ inputs.daily }}
     steps:
       - uses: actions/checkout@v4
